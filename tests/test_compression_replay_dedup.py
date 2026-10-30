@@ -31,6 +31,9 @@ def env(tmp_path):
     e._session_id = "dedup-session"
     e.context_length = 200000
     e.threshold_tokens = int(200000 * config.context_threshold)
+    # main binds storage lazily on the first real session (a discovered but
+    # unused engine must not open lcm.db); this test needs the store up front.
+    e._ensure_storage_bound("")
     try:
         yield e, e._store, "dedup-session"
     finally:

@@ -57,6 +57,7 @@ from .sqlite_util import (
     _restrict_existing_sqlite_artifacts,
     _temporary_sqlite_busy_timeout,
 )
+from .sqlite_util import write_lock_for
 from .tokens import count_message_tokens
 
 logger = logging.getLogger(__name__)
@@ -367,7 +368,7 @@ class MessageStore:
         # aliasing could intersect SQLite's flush of a write. It does not
         # change semantics for single-threaded callers and adds only a single
         # uncontended ``RLock.acquire``/``release`` pair per operation.
-        self._write_lock = threading.RLock()
+        self._write_lock = write_lock_for(self.db_path)
         self._init_db()
 
     def _init_db(self):
