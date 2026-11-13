@@ -195,6 +195,13 @@ def requires_like_fallback(query: str, sanitized: str | None = None) -> bool:
     from the index entirely, and a query that sanitizes to nothing has no terms
     left to match. Those two character classes are tested against the RAW query
     because sanitization is exactly what removes them.
+
+    A MIXED query (``🐧 report``) is deliberately NOT routed here wholesale. The
+    LIKE path scores every row that matches ANY term before applying its limit,
+    so one ordinary word beside an emoji pulls tens of thousands of rows into
+    per-row scoring and blows the recall deadline. ``split_indexable_query``
+    separates the indexable words from the unindexable characters so each runs
+    on the path that can answer it cheaply.
     """
     raw = query or ""
     safe = sanitize_fts5_query(raw) if sanitized is None else (sanitized or "")
@@ -203,6 +210,30 @@ def requires_like_fallback(query: str, sanitized: str | None = None) -> bool:
     if contains_cjk(raw) or contains_emoji(raw):
         return True
     return contains_risky_fts_ascii(safe)
+
+
+def split_indexable_query(query: str) -> tuple[str, str]:
+    """Split a mixed query into ``(indexable_text, unindexable_text)``.
+
+    The indexable half keeps every character the FTS tokenizer can spell, so it
+    reaches ``MATCH`` as ordinary terms. The unindexable half keeps only the
+    CJK runs and emoji that unicode61 drops from the index, which is the part
+    only a substring scan can find.
+
+    This is what stops one emoji from dragging a whole query onto the unbounded
+    LIKE scan: ``"🐧 report"`` splits into ``("report", "🐧")`` instead of
+    forcing ``report`` through a full-table score. A query with neither half
+    returns empty strings.
+    """
+    raw = query or ""
+    indexable: list[str] = []
+    unindexable: list[str] = []
+    for char in raw:
+        if _CJK_RE.match(char) or _EMOJI_RE.match(char):
+            unindexable.append(char)
+        else:
+            indexable.append(char)
+    return "".join(indexable), "".join(unindexable)
 
 
 def _token_variants(token: str) -> List[str]:

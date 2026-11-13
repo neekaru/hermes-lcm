@@ -48,6 +48,7 @@ from .search_query import (
     requires_like_fallback,
     sanitize_fts5_query,
     sanitize_like_query,
+    split_indexable_query,
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
 )
@@ -1464,7 +1465,29 @@ class MessageStore:
         # query with no term left after it. A raw natural-language question is
         # NOT one of those: it sanitizes to a term form the index answers, so it
         # stays on the FTS path (F31 §3).
+        #
+        # A MIXED query (``🐧 report``) is the exception: the emoji forces the
+        # whole query onto LIKE, whose ORDER BY scores every matching row before
+        # the limit applies, so one ordinary word pulls tens of thousands of
+        # rows into per-row scoring and blows the deadline (#702). Split it: the
+        # indexable words stay on the fast FTS path, and only the unindexable
+        # characters are scanned with LIKE, then the two result sets merge.
         if requires_like_fallback(query, safe_query):
+            indexable, unindexable = split_indexable_query(query)
+            indexable_safe = sanitize_fts5_query(indexable, allow_operators=allow_operators)
+            if unindexable.strip() and indexable_safe.strip() and not contains_risky_fts_ascii(indexable_safe):
+                return self._search_mixed(
+                    indexable_safe,
+                    unindexable,
+                    session_id=session_id,
+                    limit=limit,
+                    sort=sort,
+                    source=source,
+                    conversation_id=conversation_id,
+                    role=role,
+                    time_from=time_from,
+                    time_to=time_to,
+                )
             return self._search_like(
                 query,
                 session_id=session_id,
@@ -1572,6 +1595,65 @@ class MessageStore:
             if remaining <= 0:
                 return results[:limit]
             fetch_limit = min(fetch_limit * 2, remaining)
+
+    def _search_mixed(
+        self,
+        indexable_query: str,
+        unindexable_query: str,
+        session_id: str | None = None,
+        limit: int = 20,
+        sort: str | None = None,
+        source: str | None = None,
+        conversation_id: str | None = None,
+        role: str | None = None,
+        time_from: float | None = None,
+        time_to: float | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Answer a mixed query without dragging its words onto the LIKE scan.
+
+        ``indexable_query`` is the FTS-safe half (ordinary words); it runs
+        through the indexed path, which is cheap even on a large database.
+        ``unindexable_query`` is only the CJK/emoji characters the index drops;
+        it runs through LIKE, but because it contains no common word the match
+        set stays small and the per-row scoring stays bounded (#702).
+
+        The two halves are merged by ``store_id`` so a row both paths find is
+        returned once, keeping the indexed result (it carries the rank and the
+        snippet) and falling back to the LIKE result otherwise. The merged list
+        is re-sorted with the same key the indexed path uses and capped at
+        ``limit``.
+        """
+        indexed = self.search(
+            indexable_query,
+            session_id=session_id,
+            limit=limit,
+            sort=sort,
+            source=source,
+            conversation_id=conversation_id,
+            role=role,
+            time_from=time_from,
+            time_to=time_to,
+        )
+        scanned = self._search_like(
+            unindexable_query,
+            session_id=session_id,
+            limit=limit,
+            sort=sort,
+            source=source,
+            conversation_id=conversation_id,
+            role=role,
+            time_from=time_from,
+            time_to=time_to,
+        )
+
+        merged: Dict[Any, Dict[str, Any]] = {}
+        for row in scanned:
+            merged[row.get("store_id")] = row
+        for row in indexed:
+            merged[row.get("store_id")] = row
+        results = list(merged.values())
+        results.sort(key=lambda result: _fts_result_sort_key(result, sort))
+        return results[:limit]
 
     def _search_like(self, query: str, session_id: str | None = None,
                      limit: int = 20, sort: str | None = None,

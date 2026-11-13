@@ -6730,15 +6730,43 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     # -- Lifecycle ---------------------------------------------------------
 
     def shutdown(self):
+        """Release this engine's SQLite connections and runtime bindings.
+
+        Safe to call more than once and on an engine whose storage was never
+        bound: ``__del__`` runs it when a ``clone_for_agent()`` clone is
+        garbage-collected, and that clone may never have touched the database.
+        """
         self._unregister_active_engine_binding()
-        if self._adaptive_retrieval is not None:
-            self._adaptive_retrieval.close()
-        if not self._storage_bound:
+        if not getattr(self, "_storage_bound", False):
             return
-        self._store.close()
-        self._dag.close()
-        self._lifecycle.close()
-        if self._assertions is not None:
-            self._assertions.close()
-        if self._query_views is not None:
-            self._query_views.close()
+        adaptive = getattr(self, "_adaptive_retrieval", None)
+        if adaptive is not None:
+            adaptive.close()
+        for attr in ("_store", "_dag", "_lifecycle", "_assertions", "_query_views"):
+            helper = getattr(self, attr, None)
+            if helper is not None:
+                helper.close()
+        # Mark unbound so a second close (or a close racing collection) does
+        # not hand an already-closed connection to another helper.
+        self._storage_bound = False
+
+    def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
+        """Close this engine's own SQLite connections when it is discarded.
+
+        ``clone_for_agent()`` (and the ``__deepcopy__`` that delegates to it)
+        builds a brand-new engine with its own connection set to the shared
+        ``lcm.db``.  Hermes discards those clones as subagent and context
+        instances come and go, but nothing called ``shutdown()`` on them, so
+        every clone left a live connection open until the interpreter exited.
+        Under a long, heavily-loaded session that is hundreds of connections
+        holding WAL read marks and file descriptors on one database, which is
+        the pressure that shows up later as btree corruption
+        (``btreeInitPage() returns error code 11``).  Closing on collection
+        releases each clone's connections promptly; the close path is
+        idempotent and best-effort so a half-initialized clone cannot raise
+        from ``__del__``.
+        """
+        try:
+            self.shutdown()
+        except Exception:
+            pass
