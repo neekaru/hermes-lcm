@@ -60,6 +60,7 @@ from .sqlite_util import (
     _temporary_sqlite_busy_timeout,
 )
 from .sqlite_util import write_lock_for
+from .sqlite_util import hold_database_owned, release_database_owned
 from .tokens import count_message_tokens
 
 logger = logging.getLogger(__name__)
@@ -371,6 +372,13 @@ class MessageStore:
         # change semantics for single-threaded callers and adds only a single
         # uncontended ``RLock.acquire``/``release`` pair per operation.
         self._write_lock = write_lock_for(self.db_path)
+        # Cross-process ownership: hold a SHARED advisory lock for the store's
+        # whole lifetime so any destructive operation (backup, restore, file
+        # replace) can detect a live writer and refuse instead of copying or
+        # renaming the file out from under it.
+        self._owner_lock_fd: "int | None" = None
+        if not self._is_memory_database:
+            self._owner_lock_fd = hold_database_owned(self.db_path)
         self._init_db()
 
     def _init_db(self):
@@ -1984,6 +1992,11 @@ class MessageStore:
                 pass  # best-effort only; don't let this mask the real close()
             conn.close()
             self._conn = None
+        # Drop the cross-process ownership lock last, so the window in which
+        # another process may copy/replace the file only opens once this store
+        # has stopped writing to it.
+        release_database_owned(getattr(self, "_owner_lock_fd", None))
+        self._owner_lock_fd = None
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

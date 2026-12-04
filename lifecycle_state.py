@@ -24,7 +24,7 @@ from .db_bootstrap import (
     refuse_schema_version_too_new,
     run_versioned_migrations,
 )
-from .sqlite_util import write_lock_for
+from .sqlite_util import hold_database_owned, release_database_owned, write_lock_for
 
 
 def _synchronized(method):
@@ -69,6 +69,9 @@ class LifecycleStateStore:
         # Serialize read-modify-write flows so concurrent binds/frontier
         # advances cannot interleave and regress the checkpoint.
         self._lock = write_lock_for(self.db_path)
+        # Hold a SHARED cross-process ownership lock for this sidecar's lifetime
+        # so a backup/restore cannot copy or replace lcm.db while it is in use.
+        self._owner_lock_fd: "int | None" = hold_database_owned(self.db_path)
         self._init_db()
 
     def _init_db(self) -> None:
@@ -102,6 +105,8 @@ class LifecycleStateStore:
                     continue
             conn.close()
             self._conn = None
+        release_database_owned(getattr(self, "_owner_lock_fd", None))
+        self._owner_lock_fd = None
 
     def __del__(self) -> None:  # pragma: no cover - defensive resource cleanup
         try:

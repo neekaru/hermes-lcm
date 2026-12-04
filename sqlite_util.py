@@ -18,6 +18,11 @@ import uuid
 from contextlib import contextmanager
 from typing import Iterator, List
 
+try:  # POSIX advisory locks; absent on Windows, where callers degrade to no-op.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
 
 _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
@@ -346,3 +351,154 @@ def _temporary_sqlite_busy_timeout(
     finally:
         for conn, original in reversed(originals):
             conn.execute(f"PRAGMA busy_timeout={original}")
+
+
+# ── Cross-process advisory ownership of the database file ────────────────────
+#
+# WAL only coordinates *SQLite* readers and writers. It gives no protection
+# against an external process that copies, renames or replaces the database
+# file while a live connection still holds it: the process can then flush
+# through a file descriptor whose inode is no longer the one at the path, which
+# is how page 0 lost its SQLite header and became a duplicate of an ordinary
+# B-tree page (displaced header, conversation payload inside the file body).
+#
+# These helpers put a POSIX advisory lock on a sidecar ``<db>.owner-lock`` file,
+# kept separate from the database so it survives a replace of the database
+# itself. A writer (the store) holds a SHARED lock for its whole lifetime;
+# destructive operations (backup, restore, replace) must take the EXCLUSIVE
+# lock, which fails immediately while any writer is alive. flock is advisory:
+# only cooperating code observes it, and that is exactly the contract here.
+_OWNER_LOCK_SUFFIX = ".owner-lock"
+
+
+def owner_lock_path(db_path: object) -> Path:
+    """Return the sidecar path holding the cross-process ownership lock."""
+    path = Path(os.fspath(db_path))
+    return path.with_name(path.name + _OWNER_LOCK_SUFFIX)
+
+
+class DatabaseOwnedByAnotherProcess(RuntimeError):
+    """Raised when a destructive operation targets a live database.
+
+    The database is currently owned by a running process (the gateway, a CLI
+    session or a sub-agent). Copying, renaming or replacing it now would let
+    that process keep writing through its old descriptor, which corrupts the
+    file. Stop the owner first, then retry.
+    """
+
+
+class DatabaseOwnerLockUnavailable(RuntimeError):
+    """Raised when the advisory lock file cannot be opened at all."""
+
+
+def _locking_supported() -> bool:
+    return fcntl is not None
+
+
+def hold_database_owned(
+    db_path: object,
+    *,
+    blocking: bool = True,
+) -> "int | None":
+    """Take a SHARED ownership lock and return the file descriptor.
+
+    The caller holds this for as long as it may write to the database. Returns
+    ``None`` when advisory locking is unavailable on this platform, so a caller
+    can proceed without the guarantee instead of refusing to start.
+    """
+    if not _locking_supported():
+        return None
+    lock_path = owner_lock_path(db_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:  # pragma: no cover - permissions
+        raise DatabaseOwnerLockUnavailable(
+            f"{lock_path}: cannot open advisory lock file: {exc}"
+        ) from exc
+    flags = fcntl.LOCK_SH | (0 if blocking else fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fd, flags)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def release_database_owned(fd: "int | None") -> None:
+    """Release a descriptor returned by :func:`hold_database_owned`."""
+    if fd is None:
+        return
+    try:
+        if _locking_supported():
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:  # pragma: no cover - best effort
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:  # pragma: no cover
+            pass
+
+
+@contextmanager
+def exclusive_database_access(
+    db_path: object,
+    *,
+    blocking: bool = False,
+) -> Iterator[None]:
+    """Guard a destructive operation (backup, replace, restore) on ``db_path``.
+
+    Raises :class:`DatabaseOwnedByAnotherProcess` when a writer still holds the
+    database, which is the case whenever the gateway is running. With
+    ``blocking=True`` it waits for the owner to go away instead.
+    """
+    if not _locking_supported():  # pragma: no cover - Windows
+        yield
+        return
+    lock_path = owner_lock_path(db_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, flags)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise DatabaseOwnedByAnotherProcess(
+                    f"{db_path}: database is owned by a running process. "
+                    "Stop the gateway (or the session using it) before "
+                    "copying, replacing or restoring this file."
+                ) from exc
+            raise
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:  # pragma: no cover
+                pass
+    finally:
+        os.close(fd)
+
+
+def database_is_owned(db_path: object) -> bool:
+    """Return True when a running process currently holds the database."""
+    if not _locking_supported():  # pragma: no cover - Windows
+        return False
+    lock_path = owner_lock_path(db_path)
+    if not lock_path.exists():
+        return False
+    try:
+        fd = os.open(str(lock_path), os.O_RDWR)
+    except OSError:  # pragma: no cover
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        return exc.errno in (errno.EACCES, errno.EAGAIN)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
