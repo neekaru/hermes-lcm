@@ -27,6 +27,7 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     refuse_schema_version_too_new,
+    refuse_corrupt_database_header,
     run_message_identity_migration,
     run_versioned_migrations,
 )
@@ -373,6 +374,13 @@ class MessageStore:
         self._init_db()
 
     def _init_db(self):
+        # Refuse a file whose SQLite header is gone *before* opening it for
+        # writing. Opening first would let SQLite create a WAL beside a body
+        # that is not a database, and the damage would only surface later on
+        # the first statement. Raising here keeps the report immediate and
+        # leaves the original file untouched for a restore-from-backup.
+        if not self._is_memory_database:
+            refuse_corrupt_database_header(self.db_path)
         self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         refuse_schema_version_too_new(self._conn)
         configure_connection(self._conn)

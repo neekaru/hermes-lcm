@@ -41,6 +41,71 @@ class SchemaVersionTooNewError(RuntimeError):
 SCHEMA_VERSION = 5
 SQLITE_BUSY_TIMEOUT_MS = 30_000
 _MIN_DISK_SPACE_BYTES = 50 * 1024 * 1024
+
+# The first 16 bytes every SQLite database file must start with. A file whose
+# page 0 no longer carries this magic is not openable, and opening it with
+# sqlite3.connect() would not report the damage — it would only fail later, on
+# the first statement, possibly after SQLite has already created a fresh WAL
+# beside a body that is no longer a database.
+_SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+
+
+class LcmDatabaseHeaderCorrupt(RuntimeError):
+    """Raised when an on-disk lcm.db is present but its SQLite header is gone.
+
+    This is the failure mode seen when a large mmap window keeps a mapping of a
+    replaced inode and a live process writes stale pages into the new file, or
+    when external bytes land inside SQLite's write path: page 0 loses the
+    100-byte header and starts with a regular B-tree page type (0x02/0x05/0x0a/
+    0x0d) instead. The store refuses to open such a file for writing so the
+    damage is reported immediately and a restore-from-backup can happen, rather
+    than the process silently appending to a non-database.
+    """
+
+
+def database_header_is_valid(db_path: "os.PathLike[str] | str") -> bool:
+    """Return True when ``db_path`` starts with the SQLite header magic.
+
+    A path that does not exist (or is empty) counts as valid: that is a fresh
+    database and SQLite will create a correct header when it initialises it.
+    A path that cannot be read falls back to True so that a transient permission
+    or IO problem does not masquerade as corruption; the caller's real open will
+    surface it with the usual error.
+    """
+    try:
+        size = os.path.getsize(db_path)
+    except OSError:
+        return True
+    if size == 0:
+        return True
+    try:
+        with open(db_path, "rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        return True
+    if len(head) < 16:
+        return True
+    return head == _SQLITE_HEADER_MAGIC
+
+
+def refuse_corrupt_database_header(
+    db_path: "os.PathLike[str] | str",
+) -> None:
+    """Raise ``LcmDatabaseHeaderCorrupt`` when the file's header magic is gone."""
+    if database_header_is_valid(db_path):
+        return
+    try:
+        with open(db_path, "rb") as handle:
+            head = handle.read(16)
+    except OSError:
+        head = b""
+    raise LcmDatabaseHeaderCorrupt(
+        f"{db_path}: SQLite header missing at offset 0 "
+        f"(found {head.hex() or 'nothing'}). The database file is not "
+        "openable. Restore it from a backup before restarting Hermes; see the "
+        "lcm.db.broken-* files kept beside it."
+    )
+
 REQUIRED_CORE_TABLES = (
     "messages",
     "metadata",
