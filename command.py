@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 import dataclasses
 import json
+import logging
 import math
 import os
 import re
@@ -4992,6 +4993,19 @@ def _embedding_backfill_status(
 
 
 def handle_lcm_command(raw_args: str | None, engine) -> str:
+    # Commands can be dispatched to the process-wide prototype engine before any
+    # session has bound storage, which leaves engine._store/_lifecycle as None.
+    # Bind lazily here, exactly like handle_tool_call/status do, so destructive
+    # doctor paths (backup_database, prune) never touch a None store.
+    _ensure = getattr(engine, "_ensure_storage_bound", None)
+    if callable(_ensure):
+        try:
+            _ensure()
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "LCM command could not bind storage before dispatch", exc_info=True
+            )
+
     tokens = [part.strip() for part in (raw_args or "").strip().split() if part.strip()]
     if not tokens:
         return _status_text(engine)
